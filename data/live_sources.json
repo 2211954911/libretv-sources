@@ -1,0 +1,10 @@
+[
+  {
+    "name": "iptv-org 中国大陆频道",
+    "url": "https://iptv-org.github.io/iptv/countries/cn.m3u"
+  },
+  {
+    "name": "iptv-org 中文频道合集",
+    "url": "https://iptv-org.github.io/iptv/languages/zho.m3u"
+  }
+]

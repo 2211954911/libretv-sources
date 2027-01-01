@@ -1,121 +1,184 @@
-name: update-sources
+#!/usr/bin/env python3
+"""data/*.json -> LibreTV-SourceList JSON（version 2）
 
-# 每天自动重建 LibreTV 订阅内容：点播源 + 直播源。
-# 产物去向（双通道）：
-#   ① 提交回本私有仓库（代码与数据备份、可追溯）
-#   ② 同步推送到 Gitee 的【公开产物仓库】—— 供 LibreTV 订阅
-#      （私有仓库 raw 读不到，所以订阅源必须公开可读；Gitee 国内还更快）
-on:
-  schedule:
-    - cron: "0 18 * * *"     # 每天 UTC 18:00（北京 02:00）自动跑
-  workflow_dispatch:          # 也可以手动点按钮立即跑
-  push:
-    branches: [main]
-    paths-ignore:             # 产物变化不触发，避免「提交产物→再触发」死循环
-      - "sources.json"
-      - "live.m3u"
-      - "README.md"
-      - "DEPLOY.md"
+data/sources.json       点播源：[{"name","url","detail","isAdult"}]
+data/live_sources.json  直播源：[{"name","url","epg"}]
 
-permissions:
-  contents: write             # 需要写权限才能把产物提交回本仓库
+用法：python build_sources.py [--check]
+      --check 时并发探活，剔除不可达条目，并写 data/health.json
+"""
 
-env:
-  # ── 只需改下面两行 ────────────────────────────────────────
-  GITEE_USER: "hthyeah"                  # 改成你的 Gitee 用户名
-  GITEE_REPO: "libretv-sources"          # 改成你的 Gitee 公开仓库名
-  # ─────────────────────────────────────────────────────────
-  # 直播源镜像地址：构建时写进订阅的 liveSources
-  # ⚠️ Gitee 在主人网络下 TLS 被阻断（实测 Connection reset），改用 ghproxy 代理 GitHub raw
-  LIVE_MIRROR_URL: "https://ghproxy.net/https://raw.githubusercontent.com/hthyeah/libretv-sources/main/live.slim.m3u"
-  # 节目单（EPG）：51zmt，实测 100 频道 / 3800+ 条节目
-  LIVE_EPG: "http://epg.51zmt.top:8000/e.xml"
-  # 然后在 Settings → Secrets and variables → Actions 里添加
-  # 唯一的秘密：GITEE_TOKEN = Gitee 私人令牌（勾 projects 权限）
+import argparse
+import ipaddress
+import json
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlsplit
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+LIST_NAME = "我的 LibreTV 源列表"
+LIMITS = {"vod": 100, "live": 50}
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
-      - name: 实测点播源 + 构建直播源
-        run: python build_sources.py
+def norm(url: str) -> str:
+    """去尾部斜杠与空的 ? / #，与 LibreTV 导入端保持一致。"""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    p = urlsplit(url)
+    q = p.query.rstrip("&")
+    out = f"{p.scheme}://{p.netloc}{p.path}"
+    if q:
+        out += "?" + q
+    if p.fragment:
+        out += "#" + p.fragment
+    return out.rstrip("/")
 
-      - name: 提交回私有仓库
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add sources.json live.m3u
-          if git diff --cached --quiet; then
-            echo "产物无变化，跳过提交"
-          else
-            git commit -m "chore: 自动更新源列表 $(date -u '+%Y-%m-%d %H:%M UTC')"
-            git push
-          fi
 
-      # ── 第二通道：同步到 Gitee 公开产物仓库 ────────────────────────
-      # 未配置 GITEE_TOKEN 时本步骤自动跳过，不影响主流程
-      - name: 同步到 Gitee（订阅源出口）
-        continue-on-error: true
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-        run: |
-          if [ -z "$GITEE_TOKEN" ]; then
-            echo "⚠️ 未配置 GITEE_TOKEN，跳过 Gitee 同步（主流程不受影响）"
-            exit 0
-          fi
-          git clone --depth 1 \
-            "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/${GITEE_USER}/${GITEE_REPO}.git" mirror
-          cp sources.json live.m3u mirror/
-          cd mirror
-          git config user.name  "github-actions[bot]"
-          git config user.email "actions@users.noreply.gitee.com"
-          git add sources.json live.m3u
-          if git diff --cached --quiet; then
-            echo "Gitee 侧无变化"
-          else
-            git commit -m "sync: 来自 GitHub Actions $(date -u '+%Y-%m-%d %H:%M UTC')"
-            git push
-            echo "✅ 已同步到 Gitee"
-          fi
+def public_host(host: str) -> bool:
+    host = (host or "").strip("[]")
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        try:
+            if ipaddress.ip_address(info[4][0]).is_global:
+                return True
+        except ValueError:
+            continue
+    return False
 
-      - name: 写入任务摘要
-        run: |
-          {
-            echo "## 订阅内容更新完成"
-            echo ""
-            echo "触发方式：${{ github.event_name }}"
-            echo ""
-            python3 - <<'PY'
-          import json, os
-          d = json.load(open("sources.json"))
-          s = d["sources"]
-          lv = d.get("liveSources") or []
-          n_adult = sum(1 for x in s if x["isAdult"])
-          print(f"- 列表名：{d['name']}")
-          print(f"- 点播源：**{len(s)}** 个（isAdult 标记 {n_adult} 个）")
-          print(f"- 直播源：**{len(lv)}** 个")
-          if os.path.exists("live.m3u"):
-              n_ch = sum(1 for line in open("live.m3u", encoding="utf-8")
-                         if line.startswith("#EXTINF"))
-              print(f"- 直播频道：**{n_ch}** 个（合并去重后）")
-          print()
-          print("| 源名 | 地址 |")
-          print("|:--|:--|")
-          for x in s[:50]:
-              tag = " `18+`" if x["isAdult"] else ""
-              print(f"| {x['name']}{tag} | `{x['url']}` |")
-          if lv:
-              print()
-              print("### 直播源")
-              print("| 名称 | 地址 | EPG |")
-              print("|:--|:--|:--|")
-              for x in lv:
-                  print(f"| {x['name']} | `{x['url']}` | {x.get('epg','-')} |")
-          PY
-          } >> $GITHUB_STEP_SUMMARY
+
+def clean(item, kind):
+    url = norm(item.get("url", ""))
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not public_host(parts.hostname or ""):
+        return None, f"丢弃 {url or '(空 url)'}"
+    out = {"name": (item.get("name") or "").strip(), "url": url}
+    if kind == "vod":
+        detail = norm(item.get("detail", ""))
+        if detail:
+            out["detail"] = detail
+        out["isAdult"] = bool(item.get("isAdult", False))
+    else:
+        epg = norm(item.get("epg", ""))
+        if epg:
+            out["epg"] = epg
+    return out, ""
+
+
+def load(path, kind):
+    if not path.exists():
+        return []
+    raw = json.loads(path.read_text(encoding="utf-8") or "[]")
+    kept, seen = [], set()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        row, why = clean(item, kind)
+        if row is None:
+            print("  " + why)
+            continue
+        if row["url"] in seen:
+            print(f"  去重 {row['url']}")
+            continue
+        seen.add(row["url"])
+        kept.append(row)
+    limit = LIMITS[kind]
+    if len(kept) > limit:
+        print(f"  截断至 {limit} 条")
+        kept = kept[:limit]
+    return kept
+
+
+def probe(url):
+    start = time.perf_counter()
+    req = urllib.request.Request(
+        url, headers={"User-Agent": UA, "Range": "bytes=0-2047"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            body = r.read(512)
+            ms = int((time.perf_counter() - start) * 1000)
+            ok = 200 <= r.status < 400 and bool(body)
+            return {"url": url, "ok": ok, "status": r.status, "ms": ms,
+                    "error": "" if ok else "空响应"}
+    except urllib.error.HTTPError as e:
+        ms = int((time.perf_counter() - start) * 1000)
+        return {"url": url, "ok": False, "status": e.code, "ms": ms,
+                "error": f"HTTP {e.code}"}
+    except Exception as e:  # noqa: BLE001
+        ms = int((time.perf_counter() - start) * 1000)
+        return {"url": url, "ok": False, "status": 0, "ms": ms,
+                "error": type(e).__name__}
+
+
+def check(items, kind):
+    if not items:
+        return items, []
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        report = list(pool.map(lambda it: probe(it["url"]), items))
+    alive = []
+    for item, res in zip(items, report):
+        if res["ok"]:
+            alive.append(item)
+        else:
+            print(f"  探活失败 {res['error']}：{item['url']}")
+    return alive, report
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true")
+    args = ap.parse_args()
+
+    vod = load(DATA / "sources.json", "vod")
+    live = load(DATA / "live_sources.json", "live")
+    print(f"读取：点播 {len(vod)} / 直播 {len(live)}")
+
+    if args.check:
+        vod, r1 = check(vod, "vod")
+        live, r2 = check(live, "live")
+        DATA.mkdir(parents=True, exist_ok=True)
+        (DATA / "health.json").write_text(
+            json.dumps(r1 + r2, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"探活后：点播 {len(vod)} / 直播 {len(live)}")
+
+    if not vod and not live:
+        print("没有可用条目，先往 data/ 里填源。")
+        return 1
+
+    payload = {"name": LIST_NAME, "version": 2}
+    if vod:
+        payload["sources"] = vod
+    if live:
+        payload["liveSources"] = live
+
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    (ROOT / "sources.json").write_text(text, encoding="utf-8")
+    (ROOT / "public").mkdir(exist_ok=True)
+    (ROOT / "public" / "sources.json").write_text(text, encoding="utf-8")
+    print(f"生成 sources.json：点播 {len(vod)} / 直播 {len(live)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
