@@ -3,14 +3,14 @@
     "url": "https://iptv-org.github.io/iptv/countries/cn.m3u",
     "ok": true,
     "status": 206,
-    "ms": 27,
+    "ms": 14,
     "error": ""
   },
   {
     "url": "https://iptv-org.github.io/iptv/languages/zho.m3u",
     "ok": true,
     "status": 206,
-    "ms": 27,
+    "ms": 16,
     "error": ""
   }
 ]
